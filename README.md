@@ -2,7 +2,7 @@
 
 A custom integration for controlling the **VENTS TwinFresh Atmo Mini Wi-Fi** ventilation unit (recuperator) directly from Home Assistant over the local network, without any cloud dependency.
 
-> **Tested on:** TwinFresh Atmo Mini Wi-Fi · Firmware 1.4 (2024-08-07) · unit_type `0x1a00`
+> **Tested on:** TwinFresh Atmo Mini Wi-Fi (`0x1A00`) & TwinFresh Atmo Wi-Fi (`0x1B00`) · Firmware 1.4 (2024-08-07)
 > 
 > **Tested on:** Blauberg Vento V.2
 ---
@@ -118,10 +118,11 @@ FDFD + 02 + [id_len][device_id] + [pwd_len][password] + [func] + [params] + [che
 
 ## Compatibility
 
-| Device                        | Status       |
-|-------------------------------|--------------|
-| TwinFresh Atmo Mini Wi-Fi     | ✅ Tested     |
-| Vento V.2 Blauberg | same protocol, fully supported |
+| Device                                      | unit_type | Firmware         | Status                         |
+|---------------------------------------------|-----------|------------------|--------------------------------|
+| TwinFresh Atmo Mini Wi-Fi                   | `0x1A00`  | 1.4 (2024-08-07) | ✅ Tested                      |
+| TwinFresh Atmo Wi-Fi                        | `0x1B00`  | 1.4 (2024-08-07) | ✅ Tested                      |
+| Vento V.2 Blauberg                          | —         | —                | same protocol, fully supported |
 
 
 Other devices using the pyEcoventV2 protocol may work. Please open an issue with your `unit_type` value if you test on a different device.

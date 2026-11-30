@@ -125,7 +125,7 @@ def build_packet(device_id: str, password: str, func: int | str, param_bytes: by
     return HEADER_BYTES + body + chksum_bytes(body)
 
 
-def parse_response(data: bytes) -> dict[int, str]:
+def parse_response(data: bytes, expected_func: int = FUNC_RESPONSE) -> dict[int, str]:
     """Validate and parse UDP response packet. Returns {param_id: value_hex}."""
     results: dict[int, str] = {}
     if len(data) < 10 or data[:2] != HEADER_BYTES or data[2] != PACKET_TYPE:
@@ -147,8 +147,13 @@ def parse_response(data: bytes) -> dict[int, str]:
             return results
 
         resp_func = data[pointer]
-        if resp_func != FUNC_RESPONSE:
-            _LOGGER.debug("Unexpected response function 0x%02X", resp_func)
+        if resp_func != expected_func:
+            _LOGGER.debug(
+                "Discarding packet with unexpected response function 0x%02X (expected 0x%02X)",
+                resp_func,
+                expected_func,
+            )
+            return results
         pointer += 1
 
         payload = data[pointer:-2]
@@ -231,7 +236,7 @@ def decode(param_id: int, val_hex: str):
                 0x0500: "Vento Expert A30 V.2",
                 0x1100: "Vents Breezy 160-E",
                 0x1A00: "TwinFresh Atmo Mini",
-                0x1B00: "TwinFresh Atmo Mini",
+                0x1B00: "TwinFresh Atmo",
             }
             return types.get(val_int, f"0x{val_int:04X}")
         if name == "humidity":
@@ -288,26 +293,62 @@ class AtmoFan:
         sock.settimeout(self._timeout)
         return sock
 
-    def _exchange(self, sock: socket.socket, pkt: bytes, retries: int = 1) -> bytes | None:
-        """Send UDP packet via sendto/recvfrom with 1 quick retry on transient drop."""
-        target = (self._host, self._port)
+    def _resolve_host(self) -> str | None:
+        """Resolve configured host (IP or hostname) dynamically so DNS/DHCP changes are picked up."""
+        try:
+            return socket.gethostbyname(self._host)
+        except OSError as exc:
+            _LOGGER.debug("Failed to resolve host %s: %s", self._host, exc)
+            return None
+
+    def _exchange(
+        self,
+        sock: socket.socket,
+        pkt: bytes,
+        retries: int = 1,
+        resolved_ip: str | None = None,
+        expected_param_id: int | None = None,
+    ) -> dict[int, str] | None:
+        """Send UDP packet via sendto/recvfrom and return validated parsed params."""
+        target_ip = resolved_ip or self._resolve_host()
+        if not target_ip:
+            return None
+        target = (target_ip, self._port)
+
         for attempt in range(retries + 1):
             try:
                 sock.sendto(pkt, target)
-                resp, addr = sock.recvfrom(1024)
-                if addr[0] == self._host:
-                    return resp
+                deadline = time.monotonic() + self._timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout()
+                    sock.settimeout(remaining)
+                    resp, addr = sock.recvfrom(1024)
+                    if addr[0] != target_ip:
+                        continue
+                    parsed = parse_response(resp, expected_func=FUNC_RESPONSE)
+                    if not parsed:
+                        continue
+                    if expected_param_id is not None and expected_param_id not in parsed:
+                        _LOGGER.debug(
+                            "Discarding late/mismatched reply for 0x%04X (got %s)",
+                            expected_param_id,
+                            [f"0x{pid:04X}" for pid in parsed],
+                        )
+                        continue
+                    return parsed
             except socket.timeout:
                 if attempt < retries:
                     time.sleep(0.08)
                     continue
-                _LOGGER.debug("Timeout reading from %s", self._host)
+                _LOGGER.debug("Timeout reading from %s (%s)", self._host, target_ip)
                 return None
             except OSError as exc:
                 if attempt < retries:
                     time.sleep(0.1)
                     continue
-                _LOGGER.debug("UDP error communicating with %s: %s", self._host, exc)
+                _LOGGER.debug("UDP error communicating with %s (%s): %s", self._host, target_ip, exc)
                 return None
         return None
 
@@ -315,15 +356,14 @@ class AtmoFan:
         """Read a single parameter from the device."""
         pkt = build_packet(self._device_id, self._password, FUNC_READ, param_id.to_bytes(2, "big"))
         if sock is not None:
-            resp = self._exchange(sock, pkt, retries=1)
+            parsed = self._exchange(sock, pkt, retries=1, expected_param_id=param_id)
         else:
             with self._lock:
                 with self._open_socket() as own_sock:
-                    resp = self._exchange(own_sock, pkt, retries=1)
+                    parsed = self._exchange(own_sock, pkt, retries=1, expected_param_id=param_id)
 
-        if resp:
-            results = parse_response(resp)
-            for pid, val_hex in results.items():
+        if parsed:
+            for pid, val_hex in parsed.items():
                 self.data[pid] = decode(pid, val_hex)
             return self.data.get(param_id)
         return None
@@ -349,9 +389,9 @@ class AtmoFan:
         pkt = build_packet(self._device_id, self._password, FUNC_WRITE_RETURN, bytes(out))
         with self._lock:
             with self._open_socket() as sock:
-                resp = self._exchange(sock, pkt, retries=2)
-        if resp:
-            for pid, val_hex in parse_response(resp).items():
+                parsed = self._exchange(sock, pkt, retries=2)
+        if parsed:
+            for pid, val_hex in parsed.items():
                 self.data[pid] = decode(pid, val_hex)
             if param_id in SLOW_PARAMS or param_id in (0x0065, 0x0080):
                 self._force_slow_next = True
@@ -378,6 +418,10 @@ class AtmoFan:
         if include_static:
             params.extend(STATIC_PARAMS)
 
+        resolved_ip = self._resolve_host()
+        if not resolved_ip:
+            return False
+
         success = 0
         consecutive_failures = 0
 
@@ -393,15 +437,19 @@ class AtmoFan:
                         param_id.to_bytes(2, "big"),
                     )
                     retries = 1 if consecutive_failures == 0 else 0
-                    resp = self._exchange(sock, pkt, retries=retries)
-                    if resp:
-                        parsed = parse_response(resp)
-                        if parsed:
-                            for pid, val_hex in parsed.items():
-                                self.data[pid] = decode(pid, val_hex)
-                            success += 1
-                            consecutive_failures = 0
-                            continue
+                    parsed = self._exchange(
+                        sock,
+                        pkt,
+                        retries=retries,
+                        resolved_ip=resolved_ip,
+                        expected_param_id=param_id,
+                    )
+                    if parsed and param_id in parsed:
+                        for pid, val_hex in parsed.items():
+                            self.data[pid] = decode(pid, val_hex)
+                        success += 1
+                        consecutive_failures = 0
+                        continue
                     consecutive_failures += 1
                     if consecutive_failures >= 4 and success == 0:
                         _LOGGER.debug(
@@ -549,9 +597,9 @@ class AtmoFan:
         """Set manual speed as percentage (1-100%) and switch device to manual mode."""
         val = max(1, min(255, math.ceil(255 / 100 * max(1, min(100, percent)))))
         ok = self.write_param(0x0044, val)
-        if ok and self.speed != "manual":
-            self.write_param(0x0002, 0xFF)
-        return ok
+        if ok:
+            return self.write_param(0x0002, 0xFF)
+        return False
 
     def set_airflow(self, mode: str) -> bool:
         """Set airflow mode: ventilation=0, heat_recovery=1, air_supply=2."""
